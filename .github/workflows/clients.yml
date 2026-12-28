@@ -1,0 +1,112 @@
+name: Paired mTLS clients
+on:
+  schedule:
+    - cron: '17 6 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Request Android publication after testing and environment approval
+        default: false
+  push:
+    branches: [automation]
+permissions:
+  contents: read
+concurrency: mtls-clients
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.replay.outputs.changed }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - id: replay
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 prepare.py
+      - run: |
+          for repo in matrix-rust-sdk element-x-android element-x-ios; do
+            git -C "$repo" checkout-index --all --prefix="$GITHUB_WORKSPACE/src/$repo/"
+          done
+          tar czf src.tar.gz src
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: replay
+          path: |
+            src.tar.gz
+            sources.json
+          retention-days: 7
+  build:
+    needs: resolve
+    if: github.event_name != 'schedule' || needs.resolve.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: sdk, os: ubuntu-latest}
+          - {platform: android, os: ubuntu-latest}
+          - {platform: ios, os: macos-26}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: replay}
+      - run: |
+          tar xzf src.tar.gz
+          mkdir out
+          cp sources.json out/
+          bash "${{ matrix.platform }}.sh"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.platform }}
+          path: out/
+  notify:
+    needs: [resolve, build]
+    if: always() && (failure() || needs.resolve.outputs.changed == 'true')
+    runs-on: ubuntu-latest
+    permissions: {issues: write, contents: read}
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title='mTLS: review upstream or failed build'
+          body="Resolve: ${{ needs.resolve.result }}; build: ${{ needs.build.result }}. https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+          id=$(gh issue list --search "$title in:title" --json number,title --jq '.[] | select(.title=="mTLS: review upstream or failed build") | .number' --limit 1)
+          if [[ -n "$id" ]]; then gh issue comment "$id" --body "$body"; else gh issue create --title "$title" --body "$body"; fi
+  release:
+    needs: [resolve, build]
+    if: inputs.publish && github.ref == 'refs/heads/automation' && needs.resolve.outputs.changed == 'false'
+    runs-on: ubuntu-latest
+    environment: android-release
+    permissions: {contents: write}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android}
+      - name: Sign on isolated runner
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          umask 077
+          ks="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$ks"' EXIT
+          base64 -d <<< "${KEYSTORE:?missing protected signing key}" > "$ks"
+          signer=$(ls -1v "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)
+          "$signer" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out matrix.apk unsigned.apk
+          "$signer" verify --verbose matrix.apk
+          sha256sum matrix.apk sources.json > SHA256SUMS
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: replay, path: replay}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cmp sources.json replay/sources.json
+          tag="mtls-$(jq -r .android sources.json)-$GITHUB_RUN_NUMBER"
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag (Android ARM64)" --notes-file sources.json matrix.apk sources.json SHA256SUMS replay/src.tar.gz
